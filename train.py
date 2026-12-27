@@ -15,6 +15,7 @@ Launch with torchrun (one process per worker). Every method uses the same model,
 inner optimizer and token budget, so differences come from communication alone.
 """
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -32,7 +33,9 @@ def get_args():
     p.add_argument("--method", choices=["ddp", "ddp_overlap", "powersgd", "topk", "diloco"], default="ddp")
     p.add_argument("--model", choices=list(PRESETS), default="s10")
     p.add_argument("--data", default="data/tinystories", help="dir with train.bin/val.bin, or 'synthetic'")
-    p.add_argument("--batch_size", type=int, default=16, help="per worker")
+    p.add_argument("--batch_size", type=int, default=16, help="per worker, per micro-batch")
+    p.add_argument("--grad_accum", type=int, default=1,
+                   help="micro-batches per worker per step: k x the compute per sync, same bytes sent")
     p.add_argument("--block_size", type=int, default=256)
     p.add_argument("--max_steps", type=int, default=2000)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -209,6 +212,8 @@ def evaluate(model, val, iters):
 
 def main():
     a = get_args()
+    if a.grad_accum < 1:
+        raise SystemExit("--grad_accum must be >= 1")
     if a.method == "diloco" and (a.eval_interval % a.H or a.max_steps % a.H):
         raise SystemExit("for diloco, --eval_interval and --max_steps must be multiples of --H "
                          "(evaluate and finish only at sync points)")
@@ -291,10 +296,17 @@ def main():
         if use_cuda:
             torch.cuda.synchronize()
         t0 = time.perf_counter()
-        x, y = train.get()
-        _, loss = fwd(x, y)
         opt.zero_grad(set_to_none=False)
-        loss.backward()
+        losses = []
+        for j in range(a.grad_accum):
+            x, y = train.get()
+            # DDP all-reduces inside backward: skip that on all but the last micro-batch.
+            ctx = fwd.no_sync() if overlap and j < a.grad_accum - 1 else contextlib.nullcontext()
+            with ctx:
+                _, loss = fwd(x, y)
+                (loss / a.grad_accum).backward()
+            losses.append(loss.item())
+        train_loss = float(np.mean(losses))
         if use_cuda:
             torch.cuda.synchronize()
         compute_time += time.perf_counter() - t0
@@ -327,7 +339,7 @@ def main():
         rec = None
         if rank == 0 and (step + 1) % a.log_interval == 0:
             rec = {"step": step + 1, "train_time": train_time, "compute_time": compute_time,
-                   "compress_time": compress_time, "comm_time": None if overlap else comm.time, "bytes_sent_est": comm.bytes_est, "train_loss": loss.item()}
+                   "compress_time": compress_time, "comm_time": None if overlap else comm.time, "bytes_sent_est": comm.bytes_est, "train_loss": train_loss}
 
         if (step + 1) % a.eval_interval == 0 or step + 1 == a.max_steps:
             t0 = time.perf_counter()
@@ -339,7 +351,7 @@ def main():
             if rank == 0:
                 rec = rec or {"step": step + 1, "train_time": train_time, "compute_time": compute_time,
                               "compress_time": compress_time, "comm_time": None if overlap else comm.time, "bytes_sent_est": comm.bytes_est,
-                              "train_loss": loss.item()}
+                              "train_loss": train_loss}
                 rec["val_loss"] = vl
                 print(f"step {step+1:5d} | val {vl:.4f} | train_time {train_time:7.1f}s "
                       + ("| comm  (overlapped) " if overlap else f"| comm {comm.time:6.1f}s ") + f"| sent {comm.bytes_est/1e9:.3f} GB", flush=True)
@@ -360,7 +372,7 @@ def main():
         "bytes_sent_est": comm.bytes_est,
         "nic_tx_bytes": (nic1[0] - nic0[0]) if nic0 and nic1 else None,
         "nic_rx_bytes": (nic1[1] - nic0[1]) if nic0 and nic1 else None,
-        "tokens": (step + 1) * a.batch_size * a.block_size * world,
+        "tokens": (step + 1) * a.batch_size * a.block_size * a.grad_accum * world,
         "target_reached": reached,
         # identical across ranks when workers are in sync (ddp/topk always; diloco right after a sync)
         "param_checksum": float(sum(p.detach().double().sum().item() for p in params)),

@@ -12,10 +12,16 @@ Methods
               rank-r power iteration with warm start and error feedback, vector/small tensors
               sent uncompressed, plain averaging for the first --powersgd_start steps.
               --no_warm_start and --no_error_feedback give the two ablations.
+  diloco    : DiLoCo (Douillard et al., 2023) as in train.py: each worker keeps its own weights
+              and AdamW state for --H inner steps, then the mean parameter change is applied
+              by an outer Nesterov SGD step and copied back to every worker.
 
 AdamW is applied to the combined gradient (the original paper used SGD with momentum).
+--grad_accum k sums k micro-batches per worker before each step (k x the compute per sync,
+same bytes), for every method.
 """
 import argparse
+import copy
 import json
 import math
 import os
@@ -32,11 +38,12 @@ from train import Batches
 
 def get_args(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("--method", choices=["ddp", "powersgd"], required=True)
+    p.add_argument("--method", choices=["ddp", "powersgd", "diloco"], required=True)
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--model", choices=list(PRESETS), default="s10")
     p.add_argument("--data", default="data/tinystories", help="folder with train.bin/val.bin, or 'synthetic'")
-    p.add_argument("--batch_size", type=int, default=16, help="per worker")
+    p.add_argument("--batch_size", type=int, default=16, help="per worker, per micro-batch")
+    p.add_argument("--grad_accum", type=int, default=1, help="micro-batches per worker per step")
     p.add_argument("--block_size", type=int, default=256)
     p.add_argument("--max_steps", type=int, default=3000)
     p.add_argument("--warmup", type=int, default=100)
@@ -52,6 +59,9 @@ def get_args(argv=None):
     p.add_argument("--bucket_order", default=None,
                    help="JSON list of buckets (lists of parameter names) recorded from a real DDP run; "
                         "used to reproduce PyTorch's random Q initialisation exactly in tests")
+    p.add_argument("--H", type=int, default=50, help="DiLoCo inner steps per sync")
+    p.add_argument("--outer_lr", type=float, default=0.7)
+    p.add_argument("--outer_momentum", type=float, default=0.9)
     p.add_argument("--eval_interval", type=int, default=100)
     p.add_argument("--eval_iters", type=int, default=20)
     p.add_argument("--log_interval", type=int, default=10)
@@ -62,6 +72,10 @@ def get_args(argv=None):
     a = p.parse_args(argv)
     if a.powersgd_start is None:
         a.powersgd_start = max(2, a.warmup)
+    if a.grad_accum < 1:
+        p.error("--grad_accum must be >= 1")
+    if a.method == "diloco" and (a.eval_interval % a.H or a.max_steps % a.H):
+        p.error("for diloco, --eval_interval and --max_steps must be multiples of --H (as in train.py)")
     return a
 
 
@@ -162,6 +176,40 @@ class PowerSGD:
         return out
 
 
+class DiLoCoSim:
+    """K workers, each with its own model copy and AdamW; outer Nesterov SGD on shared global weights.
+    Mirrors train.py's DiLoCo class (same outer optimizer, same pseudo-gradient = global - local)."""
+
+    def __init__(self, model, K, a, cuda):
+        self.models = [model] + [copy.deepcopy(model) for _ in range(K - 1)]
+        self.opts = [torch.optim.AdamW(m.optim_groups(a.weight_decay), lr=a.lr, betas=(0.9, 0.95), fused=cuda)
+                     for m in self.models]
+        self.params = [list(m.parameters()) for m in self.models]
+        self.globals = [torch.nn.Parameter(p.detach().clone()) for p in self.params[0]]
+        self.outer = torch.optim.SGD(self.globals, lr=a.outer_lr, momentum=a.outer_momentum, nesterov=True)
+        self.full_floats = sum(p.numel() for p in self.globals)
+
+    @torch.no_grad()
+    def sync(self):
+        for i, g in enumerate(self.globals):
+            g.grad = torch.stack([g - ps[i] for ps in self.params]).mean(0)  # all-reduce mean of deltas
+        self.outer.step()
+        for ps in self.params:
+            for g, p in zip(self.globals, ps):
+                p.copy_(g)
+
+
+def local_grad(model, batches, accum):
+    """Forward/backward over `accum` micro-batches into model's .grad; returns micro-batch losses."""
+    losses = []
+    for _ in range(accum):
+        x, y = batches.get()
+        _, loss = model(x, y)
+        (loss / accum).backward()
+        losses.append(loss.item())
+    return losses
+
+
 @torch.no_grad()
 def evaluate(model, val, iters):
     model.eval()
@@ -186,7 +234,11 @@ def main(argv=None):
     trains = [Batches(a.data, "train", a.block_size, a.batch_size, a.seed * 1000 + w, dev) for w in range(K)]
     val = Batches(a.data, "val", a.block_size, a.batch_size, 999_999, dev)
 
-    if a.method == "ddp":
+    dil = None
+    if a.method == "diloco":
+        dil = DiLoCoSim(model, K, a, cuda)
+        red = dil
+    elif a.method == "ddp":
         red = DDPMean(params, K)
     else:
         buckets = json.load(open(a.bucket_order)) if a.bucket_order else None
@@ -199,33 +251,50 @@ def main(argv=None):
     json.dump(cfg, open(os.path.join(a.out, "config.json"), "w"), indent=2)
     log = open(os.path.join(a.out, "metrics.jsonl"), "w")
 
-    tokens_per_step = K * a.batch_size * a.block_size
+    tokens_per_step = K * a.batch_size * a.block_size * a.grad_accum
     sent_floats = 0  # payload each worker contributes (before the ring all-reduce factor)
     compute_t = reduce_t = 0.0
     sync = (lambda: torch.cuda.synchronize()) if cuda else (lambda: None)
     for step in range(a.max_steps):
-        for g in opt.param_groups:
-            g["lr"] = lr_at(step, a)
-        sync(); t0 = time.perf_counter()
-        G, losses = [], []
-        for w in range(K):
-            x, y = trains[w].get()
-            _, loss = model(x, y)
-            opt.zero_grad(set_to_none=False)
-            loss.backward()
-            G.append([p.grad.detach().clone() for p in params])
-            losses.append(loss.item())
-        sync(); t1 = time.perf_counter()
-        avg = red.reduce(G)
-        sync(); t2 = time.perf_counter()
-        for p, gr in zip(params, avg):
-            p.grad.copy_(gr)
-        torch.nn.utils.clip_grad_norm_(params, a.grad_clip)
-        opt.step()
-        sync(); t3 = time.perf_counter()
-        compute_t += (t1 - t0) / K + (t3 - t2)   # one worker's forward/backward + optimizer step
-        reduce_t += (t2 - t1) / K                # one worker's share of encode/decode work
-        sent_floats += red.last_floats
+        lr = lr_at(step, a)
+        if dil:
+            # Each worker: local step on its own weights and AdamW; every H steps, outer sync.
+            sync(); t0 = time.perf_counter()
+            losses = []
+            for w in range(K):
+                m, o, ps = dil.models[w], dil.opts[w], dil.params[w]
+                for g in o.param_groups:
+                    g["lr"] = lr
+                o.zero_grad(set_to_none=False)
+                losses += local_grad(m, trains[w], a.grad_accum)
+                torch.nn.utils.clip_grad_norm_(ps, a.grad_clip)
+                o.step()
+            sync(); t1 = time.perf_counter()
+            compute_t += (t1 - t0) / K
+            if (step + 1) % a.H == 0:
+                dil.sync()
+                sync(); reduce_t += time.perf_counter() - t1
+                sent_floats += dil.full_floats
+        else:
+            for g in opt.param_groups:
+                g["lr"] = lr
+            sync(); t0 = time.perf_counter()
+            G, losses = [], []
+            for w in range(K):
+                opt.zero_grad(set_to_none=False)
+                losses += local_grad(model, trains[w], a.grad_accum)
+                G.append([p.grad.detach().clone() for p in params])
+            sync(); t1 = time.perf_counter()
+            avg = red.reduce(G)
+            sync(); t2 = time.perf_counter()
+            for p, gr in zip(params, avg):
+                p.grad.copy_(gr)
+            torch.nn.utils.clip_grad_norm_(params, a.grad_clip)
+            opt.step()
+            sync(); t3 = time.perf_counter()
+            compute_t += (t1 - t0) / K + (t3 - t2)   # one worker's forward/backward + optimizer step
+            reduce_t += (t2 - t1) / K                # one worker's share of encode/decode work
+            sent_floats += red.last_floats
 
         last = step + 1 == a.max_steps
         if (step + 1) % a.log_interval == 0 or last:

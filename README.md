@@ -35,6 +35,8 @@ Methods (`--method`), all with the same model, data, AdamW inner optimizer and t
 
 Models: `s10` (~9.9M params) and `s50` (~51M), nanoGPT-style, GPT-2 tokenizer, TinyStories.
 
+`--grad_accum k` (train.py and sim.py, every method) sums `k` micro-batches per worker before each step: `k` times the compute per sync for the same bytes sent, the second axis of the break-even map. `sim.py --method diloco` simulates DiLoCo exactly on one GPU (per-worker weights and AdamW state, outer Nesterov every `H` steps); `tests/test_sim_equiv.sh` checks it, and gradient accumulation, against real 4-process training.
+
 ## Setup (Mac)
 
 ```bash
