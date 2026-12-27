@@ -1,11 +1,22 @@
 {
-  "title": "comm-aware-training: code, logs and figures for \"PowerSGD with AdamW at Small Scale: Rank, Warm Start, and Error Feedback in Communication-Compressed Language Model Training\"",
-  "description": "Code, run logs and figures for a controlled small-scale study of PowerSGD gradient compression with the AdamW optimizer: a 9.9M-parameter GPT-style model trained on TinyStories by four data-parallel workers, simulated exactly on one GPU. Includes the single-GPU K-worker simulator, its equivalence test against PyTorch DistributedDataParallel with the PowerSGD hook, the experiment scripts, all run logs and summaries, the manuscript source, and the script that reproduces every number and figure in the paper.",
+  "title": "diloco-breakeven: code and run logs for a break-even study of DiLoCo vs synchronous data-parallel training under cloud network constraints",
+  "description": "Code and run logs for a small-scale study of when DiLoCo (infrequent synchronization with an outer Nesterov step) reaches a target loss faster in wall-clock time than synchronous data-parallel training, as a function of network bandwidth, latency and compute per synchronization (gradient accumulation). Includes the single-GPU K-worker simulator and its equivalence test against real multi-process training, the multi-node cluster driver with network measurement and shaping, the compute + communication cost model, and the experiment scripts.",
   "upload_type": "software",
   "creators": [
-    {"name": "Gyakobo, Andrew", "orcid": "0009-0006-6820-0713"}
+    {
+      "name": "Gyakobo, Andrew",
+      "orcid": "0009-0006-6820-0713"
+    }
   ],
   "license": "MIT",
-  "keywords": ["distributed training", "gradient compression", "PowerSGD", "AdamW", "communication efficiency", "language models", "TinyStories"],
+  "keywords": [
+    "distributed training",
+    "DiLoCo",
+    "local SGD",
+    "communication efficiency",
+    "cloud networking",
+    "language models",
+    "TinyStories"
+  ],
   "access_right": "open"
 }

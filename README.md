@@ -1,23 +1,18 @@
-# comm-aware-training
+# diloco-breakeven
 
-## Paper: PowerSGD with AdamW at small scale
+**When does less communication mean faster training?** Code for a break-even study of DiLoCo against synchronous data-parallel training of small language models under cloud network constraints (A. Gyakobo, in preparation for IEEE Cloud Summit 2027).
 
-*PowerSGD with AdamW at Small Scale: Rank, Warm Start, and Error Feedback in Communication-Compressed Language Model Training* (A. Gyakobo, submitted to ICAIBDAQS 2027). Manuscript: `paper/icaibdaqs/`. Run logs, summaries and figures: `results/icaibdaqs/`.
+Forked from [comm-aware-training](https://github.com/Gyakobo/comm-aware-training) at release v1.0-icaibdaqs (DOI [10.5281/zenodo.25639433](https://doi.org/10.5281/zenodo.25639433)), which holds the PowerSGD paper's manuscript, logs and figures.
 
-Everything runs on one GPU: `sim.py` simulates 4 data-parallel workers exactly, and `tests/test_sim_equiv.sh` checks it against real 4-process PyTorch DDP with the PowerSGD hook (final weights agree to within 1e-5).
+Convergence runs use one GPU: `sim.py` simulates 4 data-parallel workers exactly, and `tests/test_sim_equiv.sh` checks it against real 4-process training (DDP, PowerSGD, DiLoCo, gradient accumulation; final weights agree to within 2e-5). Wall-clock comes from the cost model and real multi-node runs.
 
 ```bash
 pip install -r requirements.txt
-python data/prepare.py                                   # TinyStories, GPT-2 tokenizer
-bash tests/test_sim_equiv.sh                             # simulator vs real DDP (CPU, a few minutes)
-STEPS=6000 bash scripts/run_icaibdaqs.sh lr              # learning-rate sweep (DDP)
-STEPS=6000 LR=4e-3 bash scripts/run_icaibdaqs.sh main    # 7 setups x 3 seeds
-python3 analysis/paper_icaibdaqs.py runs/icaibdaqs paper/icaibdaqs/figures   # every number and figure in the paper
+python data/prepare.py                 # TinyStories, GPT-2 tokenizer
+bash tests/test_sim_equiv.sh           # simulator vs real training (CPU, ~11 min)
 ```
 
-On an RTX 3070 Ti each 6,000-step run takes about 22 minutes.
-
-## Communication-aware training under network constraints (work in progress)
+## Communication-aware training under network constraints
 
 When does cutting communication (gradient compression, infrequent sync) actually reach a target loss faster than synchronous data-parallel training on real cloud networks? And does a simple compute + communication cost model predict the crossover?
 

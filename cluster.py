@@ -136,7 +136,7 @@ def main():
         argv, train_args = argv[:k], argv[k + 1:]
     p = argparse.ArgumentParser()
     p.add_argument("--hosts", default="hosts.txt")
-    p.add_argument("--repo", default="~/comm-aware-training", help="repo path on the nodes")
+    p.add_argument("--repo", default="~/diloco-breakeven", help="repo path on the nodes")
     p.add_argument("--activate", default="source .venv/bin/activate &&", help="prefix to enter the env on nodes")
     p.add_argument("--port", default="29500")
     sub = p.add_subparsers(dest="cmd", required=True)

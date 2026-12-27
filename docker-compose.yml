@@ -3,7 +3,7 @@
 #     docker compose up --abort-on-container-exit
 x-worker: &worker
   build: .
-  image: comm-aware:cpu
+  image: diloco-breakeven:cpu
   cap_add: [NET_ADMIN]
   volumes: [".:/work"]
   shm_size: 1g
