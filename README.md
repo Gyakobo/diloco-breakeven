@@ -12,6 +12,14 @@ python data/prepare.py                 # TinyStories, GPT-2 tokenizer
 bash tests/test_sim_equiv.sh           # simulator vs real training (CPU, ~11 min)
 ```
 
+Convergence grid (DDP vs DiLoCo x gradient accumulation k = 1, 4, 16, fixed token budget, 3 seeds; ~22 min per run on an RTX 3070 Ti):
+
+```bash
+bash scripts/run_breakeven.sh pilot                      # GPU minutes per run at each k
+bash scripts/run_breakeven.sh lr                         # DDP learning rate at k = 4 and 16
+LR_K4=... LR_K16=... nohup bash scripts/run_breakeven.sh main > main.log 2>&1 &
+```
+
 ## Communication-aware training under network constraints
 
 When does cutting communication (gradient compression, infrequent sync) actually reach a target loss faster than synchronous data-parallel training on real cloud networks? And does a simple compute + communication cost model predict the crossover?
