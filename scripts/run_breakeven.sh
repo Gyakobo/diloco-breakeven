@@ -7,6 +7,7 @@
 #   bash scripts/run_breakeven.sh lr      # DDP learning-rate check at k = 4 and 16 (k = 1 uses 4e-3 from ICAIBDAQS)
 #   LR_K4=4e-3 LR_K16=8e-3 bash scripts/run_breakeven.sh main   # the grid, 3 seeds
 #   DRY=1 bash scripts/run_breakeven.sh main                    # print the commands only
+#   bash scripts/run_breakeven.sh outer   # DiLoCo outer-LR check at k = 1, H = 5 and 25 (0.7 is in main)
 #
 # Long runs: nohup bash scripts/run_breakeven.sh main > main.log 2>&1 &
 # Finished runs (summary.json present) are skipped, so re-running resumes.
@@ -79,5 +80,16 @@ PY
         done
       done
     done ;;
-  *) echo "usage: $0 pilot|lr|main"; exit 1 ;;
+  outer)
+    # Outer Nesterov LR 0.7 / momentum 0.9 comes from DiLoCo setups with H in the hundreds; with H = 5
+    # (1200 outer steps) it may overshoot. Seed 0, k = 1; the 0.7 runs are diloco_k1_H*_s0 from main.
+    be=$(base_eval 1)
+    for H in 5 25; do
+      for olr in ${OUTER_LRS:-0.3 0.5 1.0}; do
+        ev=$(( H > be ? H : be ))
+        run "diloco_k1_H${H}_olr${olr}_s0" 1 "$ev" \
+            "--method diloco --H $H --outer_lr $olr --lr $LR_K1 --seed 0"
+      done
+    done ;;
+  *) echo "usage: $0 pilot|lr|main|outer"; exit 1 ;;
 esac
