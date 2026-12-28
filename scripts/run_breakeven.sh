@@ -8,6 +8,7 @@
 #   LR_K4=4e-3 LR_K16=8e-3 bash scripts/run_breakeven.sh main   # the grid, 3 seeds
 #   DRY=1 bash scripts/run_breakeven.sh main                    # print the commands only
 #   bash scripts/run_breakeven.sh outer   # DiLoCo outer-LR check at k = 1, H = 5 and 25 (0.7 is in main)
+#   bash scripts/run_breakeven.sh tuned   # finish outer-LR tuning per H, then DiLoCo grid at k = 1, 4, 3 seeds
 #
 # Long runs: nohup bash scripts/run_breakeven.sh main > main.log 2>&1 &
 # Finished runs (summary.json present) are skipped, so re-running resumes.
@@ -25,8 +26,8 @@ DATA=${DATA:-data/tinystories}
 OUT=${OUT:-runs/breakeven}
 SEEDS=${SEEDS:-"0 1 2"}
 LR_K1=${LR_K1:-4e-3}
-LR_K4=${LR_K4:-4e-3}
-LR_K16=${LR_K16:-4e-3}
+LR_K4=${LR_K4:-2e-3}     # picked by the lr step
+LR_K16=${LR_K16:-2e-3}   # used in main; a later check found 1e-3 better (k = 16 dropped from tuned)
 OUTER_LR=${OUTER_LR:-0.7}
 DRY=${DRY:-}
 
@@ -91,5 +92,45 @@ PY
             "--method diloco --H $H --outer_lr $olr --lr $LR_K1 --seed 0"
       done
     done ;;
-  *) echo "usage: $0 pilot|lr|main|outer"; exit 1 ;;
+  tuned)
+    # 1. Outer-LR tuning at k = 1, seed 0, over 0.1 0.3 0.5 0.7 1.0 for every H
+    #    (0.7 runs are diloco_k1_H*_s0 from main; 0.3 0.5 1.0 at H = 5, 25 from outer).
+    be=$(base_eval 1)
+    for H in 5 25 125; do
+      for olr in 0.1 0.3 0.5 1.0; do
+        [ "$H" = 25 ] && [ "$olr" = 0.1 ] && continue   # H = 25 is flat over 0.3-0.7
+        ev=$(( H > be ? H : be ))
+        run "diloco_k1_H${H}_olr${olr}_s0" 1 "$ev" \
+            "--method diloco --H $H --outer_lr $olr --lr $LR_K1 --seed 0"
+      done
+    done
+    [ -n "$DRY" ] && { echo "(DRY: grid depends on tuning results)"; exit 0; }
+    # 2. Best outer LR per H = lowest final val loss among the seed-0 runs
+    declare -A BEST
+    for H in 5 25 125; do
+      BEST[$H]=$(python3 - "$OUT" "$H" <<'PY2'
+import json, os, sys
+out, H = sys.argv[1], sys.argv[2]
+cands = {"0.7": f"{out}/diloco_k1_H{H}_s0"}
+for olr in ("0.1", "0.3", "0.5", "1.0"):
+    cands[olr] = f"{out}/diloco_k1_H{H}_olr{olr}_s0"
+res = {o: json.load(open(f"{d}/summary.json"))["final_val_loss"]
+       for o, d in cands.items() if os.path.exists(f"{d}/summary.json")}
+print(min(res, key=res.get))
+PY2
+)
+      echo "picked outer_lr H=$H: ${BEST[$H]}"
+    done
+    # 3. DiLoCo grid at each H's best outer LR, k = 1 and 4, 3 seeds (0.7 reuses the main runs)
+    for seed in $SEEDS; do
+      for k in 1 4; do
+        be=$(base_eval "$k"); lr=$(lr_for "$k")
+        for H in 5 25 125; do
+          olr=${BEST[$H]}; ev=$(( H > be ? H : be ))
+          if [ "$olr" = 0.7 ]; then name="diloco_k${k}_H${H}_s$seed"; else name="diloco_k${k}_H${H}_olr${olr}_s$seed"; fi
+          run "$name" "$k" "$ev" "--method diloco --H $H --outer_lr $olr --lr $lr --seed $seed"
+        done
+      done
+    done ;;
+  *) echo "usage: $0 pilot|lr|main|outer|tuned"; exit 1 ;;
 esac
